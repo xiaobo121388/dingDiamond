@@ -1,4 +1,4 @@
-name: Build DingShouYi (Windows / Android / iOS)
+name: Build & Release DingShouYi (Windows / Android / iOS)
 
 on:
   push:
@@ -6,6 +6,9 @@ on:
     tags: ['v*']
   pull_request:
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   test-and-web:
@@ -32,12 +35,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: npm ci
       - run: npm run tauri:build
+      - name: Prepare Windows release files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path release-win | Out-Null
+          Copy-Item "src-tauri/target/release/dingshouyi.exe" "release-win/DingShouYi-windows-x64-portable.exe"
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($nsis) {
+            Copy-Item $nsis.FullName "release-win/DingShouYi-windows-x64-setup.exe"
+          }
       - uses: actions/upload-artifact@v4
         with:
           name: dingshouyi-windows
-          path: |
-            src-tauri/target/release/dingshouyi.exe
-            src-tauri/target/release/bundle/nsis/*.exe
+          path: release-win/*
 
   build-android:
     needs: test-and-web
@@ -53,16 +63,20 @@ jobs:
           distribution: temurin
           java-version: 21
       - run: npm ci
-      - run: npm run cap:sync
+      - run: npm run build && npx cap sync android
       - name: Build Android APK
         working-directory: android
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug
+      - name: Prepare Android release file
+        run: |
+          mkdir -p release-android
+          cp android/app/build/outputs/apk/debug/app-debug.apk release-android/DingShouYi-android.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: dingshouyi-android-apk
-          path: android/app/build/outputs/apk/debug/*.apk
+          name: dingshouyi-android
+          path: release-android/*
 
   build-ios:
     needs: test-and-web
@@ -75,6 +89,9 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build && npx cap sync ios
+      - name: Install CocoaPods dependencies
+        working-directory: ios/App
+        run: pod install
       - name: Build unsigned iOS IPA (for Xcode / AltStore / SideStore)
         working-directory: ios/App
         run: |
@@ -87,11 +104,43 @@ jobs:
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO \
+            DEVELOPMENT_TEAM="" \
             build
           mkdir -p Payload
           cp -r build/Build/Products/Release-iphoneos/App.app Payload/App.app
-          zip -r DingShouYi-unsigned.ipa Payload
+          zip -r DingShouYi-ios-unsigned.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
-          name: dingshouyi-ios-ipa
-          path: ios/App/DingShouYi-unsigned.ipa
+          name: dingshouyi-ios
+          path: ios/App/DingShouYi-ios-unsigned.ipa
+
+  publish-release:
+    needs: [test-and-web, build-windows, build-android, build-ios]
+    if: always() && startsWith(github.ref, 'refs/tags/v') && needs.test-and-web.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dingshouyi-*
+          path: release-assets
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        working-directory: release-assets
+        run: |
+          ls -lh
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release upload "$TAG_NAME" release-assets/* --clobber
+            gh release edit "$TAG_NAME" --title "叮收益 (dingDiamond) $TAG_NAME" --notes-file RELEASE_NOTES.md
+          else
+            gh release create "$TAG_NAME" release-assets/* \
+              --title "叮收益 (dingDiamond) $TAG_NAME" \
+              --notes-file RELEASE_NOTES.md
+          fi
